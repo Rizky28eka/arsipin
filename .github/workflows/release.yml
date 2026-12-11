@@ -1,0 +1,78 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Uji saja, jangan membuat GitHub Release'
+        type: boolean
+        default: true
+permissions:
+  contents: write
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.d.outputs.backend }}
+      frontend: ${{ steps.d.outputs.frontend }}
+      any: ${{ steps.d.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: d
+        run: |
+          b=false; f=false
+          test -f backend/pom.xml && b=true
+          test -f frontend/package.json && f=true
+          echo "backend=$b" >> "$GITHUB_OUTPUT"
+          echo "frontend=$f" >> "$GITHUB_OUTPUT"
+          if [ "$b" = true ] || [ "$f" = true ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "any=false" >> "$GITHUB_OUTPUT"; fi
+  backend:
+    needs: detect
+    if: needs.detect.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21, cache: maven }
+      - run: ./mvnw -B package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arsipin-backend-jar
+          path: |
+            backend/target/*.jar
+            !backend/target/*.original
+  frontend:
+    needs: detect
+    if: needs.detect.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: tar czf ../arsipin-frontend-dist.tar.gz dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arsipin-frontend-dist
+          path: arsipin-frontend-dist.tar.gz
+  release:
+    needs: [detect, backend, frontend]
+    if: ${{ !cancelled() && !failure() && needs.detect.outputs.any == 'true' && inputs.dry_run != true && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+      - name: Buat GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mapfile -t files < <(find dist-release -type f)
+          test "${#files[@]}" -gt 0
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --generate-notes
